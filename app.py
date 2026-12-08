@@ -14181,6 +14181,18 @@ def _model_ctx_budget(pid, model):
 _PROVIDER_HARD_REQUEST_CAP = frozenset({"groq"})
 
 
+def _hard_cap_provider_usable():
+    """True when at least one hard-request-cap provider (groq) is enabled and
+    usable right now -- a cheap gate so _rr_hardcap_fit_est's extra clearing
+    pass never runs when nothing could use its answer anyway. Reuses the same
+    enabled+keyed test routing itself trusts (_enabled_keyed), so this never
+    drifts from what the router actually treats as usable. Never raises."""
+    try:
+        return any(pid in _PROVIDER_HARD_REQUEST_CAP for pid in _enabled_keyed())
+    except Exception:                                            # noqa: BLE001
+        return False
+
+
 def _model_ctx_info(pid, model):
     """(budget, source) for a model's INPUT window, most specific first:
       "learned"   -- from a real 400/413 (authoritative, expires after
@@ -14225,11 +14237,25 @@ def _window_fits(pid, model, est):
     but a hard per-request cap (groq's 8K TPM) does. This is what keeps a
     last-chance pick (the quality fallback, the roles actor walk) from handing a
     79K request to a model whose window is ~8K -- it can only ever overflow,
-    wasting the one fallback slot / actor hop it was given. Never raises."""
+    wasting the one fallback slot / actor hop it was given.
+
+    For a pid in _PROVIDER_HARD_REQUEST_CAP, `est` is additionally capped at
+    g.rr_hardcap_est (set by _rr_set_request_fit -- see _rr_hardcap_fit_est):
+    a request that LOOKS too big for groq's 8K cap may still fit once its
+    stale tool output is cleared, and that clearing pass is only worth running
+    for a provider this restrictive. Never raises the effective size, only
+    lowers it, and only for a hard-cap pid."""
     try:
         need = int(int(est or 0))
         if need <= 0:
             return True
+        if pid in _PROVIDER_HARD_REQUEST_CAP:
+            try:
+                hc = getattr(g, "rr_hardcap_est", None)
+                if isinstance(hc, int) and 0 < hc < need:
+                    need = hc
+            except Exception:                                    # noqa: BLE001
+                pass
         need = int(need * 1.15) + 512
         lim, src = _model_ctx_info(pid, model)
         if src == "default":
@@ -18656,10 +18682,23 @@ def _rr_set_request_fit(messages, tools, orig_est):
     the window/route decisions that only receive `est` (routing's roomy filter,
     _ChainClock._roomy_first, the quality fallback, the long-context band) can
     read it through _rr_fit. Returns it. Never raises (a missing app context
-    just means _rr_fit falls back to the original est)."""
+    just means _rr_fit falls back to the original est).
+
+    Also stashes g.rr_hardcap_est when a hard-request-cap provider (groq) is
+    actually usable: see _rr_hardcap_fit_est. Skipped otherwise so the extra
+    clearing pass costs nothing on an install with no such provider."""
     sent = _rr_compute_sent_est(messages, tools, orig_est)
     try:
         g.rr_sent_est = sent
+    except Exception:                                            # noqa: BLE001
+        pass
+    try:
+        if _hard_cap_provider_usable():
+            hc = _rr_hardcap_fit_est(messages, tools, orig_est)
+            g.rr_hardcap_est = hc
+            if isinstance(hc, int) and hc < int(orig_est or 0):
+                _log.info("[ctx] hard-cap fit: a groq-type provider could take "
+                          "~%d tokens after clearing (was ~%d)", hc, int(orig_est or 0))
     except Exception:                                            # noqa: BLE001
         pass
     return sent
@@ -18680,6 +18719,40 @@ def _rr_fit(orig_est):
         if isinstance(s, int) and 0 < s <= orig:
             return s
         return orig
+    except Exception:                                            # noqa: BLE001
+        return int(orig_est or 0)
+
+
+def _rr_hardcap_fit_est(messages, tools, orig_est):
+    """A SECOND, deeper post-clear estimate used ONLY to decide whether a
+    hard-request-cap provider (groq: an 8K TPM hard cap -- see
+    _PROVIDER_HARD_REQUEST_CAP) could take this request, never for what is
+    actually SENT to any model.
+
+    MEASURED (turn-roles.jsonl): of 4253 real tool-turn calls, only 373 (8.8%)
+    had a SENT size under 8000 tokens, and _rr_compute_sent_est only runs
+    clearing above OLD_RESULT_CLEAR_FROM_TOKENS (60000) -- so a 15K-50K turn
+    that is mostly stale tool output was dismissed for groq outright, never
+    given the chance clearing could have given it. ctxwin.clear_old_tool_
+    results already has the escape hatch (`min_tokens=0` disables its own size
+    floor), so this just reuses it with no floor, purely to ANSWER THE FIT
+    QUESTION -- the actual hop, if one is later dispatched to groq, still goes
+    through the ordinary per-hop clearing/compaction in _upstream_chat exactly
+    as before. Always <= orig_est. Never raises."""
+    try:
+        orig = int(orig_est or 0)
+        if orig <= 0 or not isinstance(messages, list):
+            return orig
+        if not config.get_flag("hard_cap_fit_clearing", True):
+            return orig
+        if not config.get_flag("old_tool_result_clearing", True):
+            return orig
+        out, st = ctxwin.clear_old_tool_results(
+            messages, est_tokens=orig, min_tokens=0,
+            **_cmem_stub_kwargs(_cmem_sizing_stub_fn()))
+        if out is messages or not st.get("cleared"):
+            return orig
+        return min(orig, _est_tokens(out, tools))
     except Exception:                                            # noqa: BLE001
         return int(orig_est or 0)
 

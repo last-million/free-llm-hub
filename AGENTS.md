@@ -11173,3 +11173,50 @@ Copies already taken under the old license keep the terms they were given. Do no
 or extra text to `LICENSE`.
 
 Release-note: improved: the hub is now fully open source under the MIT License, free to use for any purpose including commercial.
+
+## An 8K-token-cap provider gets a chance once stale tool output is cleared (2026-12-08)
+
+Owner: "we can chunk for ones that have this 8000 tokens... and adapt the tasks for them to be used
+and helpful at certain times." Covered by `tests/test_hard_cap_fit_clearing.py` (17, hermetic: fake
+ctxwin/config, `A.app.test_request_context()`; no network).
+
+- **Why literal "chunking" was not built.** groq's free tier caps ONE request at ~8000 tokens
+  (`_PROVIDER_HARD_REQUEST_CAP`). A coding-agent tool turn is ONE request/ONE reply by the CLI's own
+  contract (OpenCode/Codex/Claude Code expect a single coherent next action from the full current
+  state); splitting that single decision across several stateless 8K-sized calls would mean
+  reimplementing the CLI's own tool loop, which the CLIs do not support receiving back in pieces. That
+  was not attempted.
+- **What was already true, MEASURED**: of 4253 real tool-turn calls in `turn-roles.jsonl` on this
+  install, 373 (8.8%) already had a SENT size under 8000 tokens -- groq-sized turns are not rare, and
+  the fit check (`_window_fits`) already uses the POST-CLEAR size at most call sites
+  (`_rr_fit`/`g.rr_sent_est`, from the 2026-10-10 "Fewer wasted hops" work) rather than the raw request
+  size. The gap: that clearing pass (`_rr_compute_sent_est`) only runs ABOVE
+  `ctxwin.OLD_RESULT_CLEAR_FROM_TOKENS` (60000), so a 15K-50K-token turn that is mostly stale tool
+  output -- exactly the shape clearing is built to shrink -- was never even tried against it, and was
+  dismissed for groq outright on the raw size.
+- **The fix**: `_rr_hardcap_fit_est(messages, tools, orig_est)` reuses `ctxwin.clear_old_tool_results`
+  with its own documented escape hatch, `min_tokens=0` ("0 disables the size gate"), so it runs
+  REGARDLESS of the 60000 floor -- purely to answer the fit question for a hard-cap provider, never to
+  change what is actually SENT to any model (the ordinary per-hop clearing/compaction in
+  `_upstream_chat` is unchanged). `_hard_cap_provider_usable()` (reuses `_enabled_keyed()`) gates it so
+  the extra clearing pass costs nothing when no hard-cap provider is enabled+keyed. `_rr_set_request_fit`
+  (called once per request by all three /v1 handlers and the roles run) stashes the result on
+  `g.rr_hardcap_est` alongside the existing `g.rr_sent_est`. `_window_fits(pid, model, est)` additionally
+  caps `est` at `g.rr_hardcap_est` ONLY when `pid in _PROVIDER_HARD_REQUEST_CAP` -- never for any other
+  provider, and only ever LOWERS the effective size, never raises it.
+- **Flag** `hard_cap_fit_clearing` (`config.get_flag`, default on; reads an unreadable config as off, same
+  posture as the other `_rr_*` flags). Off = the hardcap estimate is never computed and `_window_fits`
+  behaves byte-for-byte as before for every provider, groq included.
+- **Result**: a coding-agent turn whose RAW size looks too big for groq's 8K cap, but which is mostly
+  stale tool output, now gets a real chance once that output is cleared -- "helpful at certain times" is
+  exactly those turns, plus the small turns that already fit, plus the hub's own cheap internal helper
+  calls (skill picker, Multi work/chat verdict) that already route there (`helpers_fast_first`, 2026-11-09).
+- **Limits, said plainly.** This does not make groq usable for every big agent turn: most real coding
+  sessions carry a system prompt + tool schemas + the hub's own briefs that alone are well over 8000
+  tokens, and `clear_old_tool_results` never touches those -- only stale TOOL RESULT content. For such
+  turns the cleared estimate still exceeds 8K and groq is correctly excluded, same as before. This is a
+  widened chance, not a guarantee; measured reliability, rests and the per-provider failure ledger still
+  apply once groq IS tried and fails. Not verified against live groq traffic on this install -- the
+  change is proven by the hermetic tests and the 8.8% figure above, not by a before/after live run.
+
+Release-note: improved: a free provider with a very small per-request token limit (such as Groq) now gets a real chance on mid-size coding-agent turns, because the hub tries clearing old tool output first instead of ruling it out on the raw size.
