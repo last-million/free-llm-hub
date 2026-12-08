@@ -11,9 +11,8 @@ machine, encrypted at rest.
 http://127.0.0.1:8787
 ```
 
-> **License:** source-available under **PolyForm Noncommercial 1.0.0** —
-> personal, hobby, research and study use only. You may not sell it, host it as
-> a paid service, or use it in a commercial product. See [`LICENSE`](LICENSE).
+> **Open source** under the **MIT License** — use it, change it, share it or sell
+> it, for any purpose; keep the copyright notice. See [`LICENSE`](LICENSE).
 
 ---
 
@@ -451,5 +450,5 @@ every provider whose key you add.
 
 ## License
 
-**PolyForm Noncommercial License 1.0.0** — see [`LICENSE`](LICENSE).
-Noncommercial use only. For commercial use, contact the author.
+**MIT License** — see [`LICENSE`](LICENSE). Vendored third-party code keeps its
+own MIT notice beside it (`.agents/skills/last30days/`, `skills_ecc/`).

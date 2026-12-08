@@ -80,7 +80,7 @@ def test_the_footer_still_exists_for_every_other_view():
     """It carries the licence notice; hiding it globally would be a different
     change from the one that was asked for."""
     assert '<footer class="site-footer">' in SRC
-    assert "PolyForm Noncommercial" in SRC
+    assert "open source under the MIT License" in SRC
 
 
 def test_the_banner_still_exists_and_still_shows():

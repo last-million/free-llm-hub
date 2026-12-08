@@ -11162,3 +11162,14 @@ Owner, OpenCode: "why does the hub stop sometimes and not continue".
   (e) Not live until the hub restarts on this code (the auto-update drains and restarts it).
 
 Release-note: fix: when a free model finishes a reply by saying what it will do next ("Let me run...") without doing it, OpenCode now retries on another model automatically instead of stopping and waiting for you to type "continue".
+
+## Open source: MIT (owner, 2026-12-08)
+
+Owner: "make the repo open source 100%". The project moved from PolyForm Noncommercial 1.0.0 to the MIT
+License: `LICENSE` (the canonical text only, so GitHub detects it), README, `pyproject.toml` and the
+dashboard footer. The only outside commit (`a972b44`) is not on main and none of its lines survive;
+vendored code under `.agents/skills/last30days/` and `skills_ecc/` is MIT and keeps its own notices.
+Copies already taken under the old license keep the terms they were given. Do not add use restrictions
+or extra text to `LICENSE`.
+
+Release-note: improved: the hub is now fully open source under the MIT License, free to use for any purpose including commercial.

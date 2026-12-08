@@ -89,9 +89,9 @@ def test_the_python_floor_matches_what_the_launcher_installs():
 
 
 def test_the_license_is_stated_before_the_install_instructions():
-    """Noncommercial-only is the first thing a reader has to know, not a
+    """What you may do with it is the first thing a reader has to know, not a
     footnote after they have deployed it."""
-    assert README.index("PolyForm") < README.index("## Install")
+    assert README.index("MIT License") < README.index("## Install")
 
 
 def test_the_swarm_cli_it_advertises_exists():
