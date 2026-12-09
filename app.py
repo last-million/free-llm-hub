@@ -32244,6 +32244,19 @@ _DEFAULT_BLOCKED_IDENTITIES = frozenset({
     "glm-4.5-flash",
     "glm-4.6v-flash",
     "glm-4.7-flash",
+    # OWNER DECISION 2026-12-09: on OpenRouter, blocking flint-v1.0 (above) left five
+    # other free models that ALL score the hub's unknown-family floor (10, the same
+    # tier as the blocked flint-v1.0) -- muse-ember-1.1, flint-latest, flint-v1.1,
+    # toolcall, particle-1. Nothing distinguishes one from another; the router simply
+    # landed repeatedly on flint-v1.1/-latest overnight (reasoning-stalling for 100+ s
+    # each time, handed to the next model, retried a few minutes later) because they
+    # were the only unblocked, tool-capable, non-vision candidates OpenRouter's free
+    # catalog had left -- not because they answered well.
+    "muse-ember-1.1",
+    "flint-latest",
+    "flint-v1.1",
+    "toolcall",
+    "particle-1",
 })
 # Identities this hub SHIPPED as blocked once and no longer does (the 3.5 chat
 # variants of Nemotron, 2026-10-23: nemotron_gen). Shipping is a one-way door --

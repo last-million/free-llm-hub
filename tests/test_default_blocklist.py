@@ -177,6 +177,27 @@ def test_the_old_glm_flash_models_ship_blocked_and_the_newer_ones_do_not(store):
             assert not A._is_model_blocked_by_user(pid, mid), (pid, mid)
 
 
+def test_the_other_openrouter_rock_bottom_models_ship_blocked(store):
+    """OWNER DECISION 2026-12-09: once flint-v1.0 was blocked, OpenRouter's free
+    catalog still had five more models that ALL score the unknown-family floor
+    (10) -- the router landed repeatedly on flint-v1.1/-latest overnight only
+    because they were the last unblocked, tool-capable, non-vision candidates
+    left, not because they answered well."""
+    five = {"muse-ember-1.1", "flint-latest", "flint-v1.1", "toolcall", "particle-1"}
+    assert five <= A._DEFAULT_BLOCKED_IDENTITIES
+    A._seed_default_blocks()
+    with A.app.test_request_context("/v1/chat/completions"):
+        for pid, mid in (("openrouter", "meta/muse-ember-1.1:free"),
+                         ("openrouter", "~recursive/flint-latest:free"),
+                         ("openrouter", "recursive/flint-v1.1:free"),
+                         ("openrouter", "scaledown/toolcall:free"),
+                         ("openrouter", "particle-ai/particle-1:free"),
+                         ("g4f", "srv_monk1pkz433a519ff2be:meta/muse-ember-1.1:free")):
+            assert A._is_model_blocked_by_user(pid, mid), (pid, mid)
+        # a stronger, unrelated model is untouched
+        assert not A._is_model_blocked_by_user("nvidia", "z-ai/glm-5.3")
+
+
 def test_nothing_install_specific_is_shipped():
     for ident in A._DEFAULT_BLOCKED_IDENTITIES:
         assert not ident.startswith(("srv_", "pa:")), ident     # g4f backend ids

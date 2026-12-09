@@ -11220,3 +11220,40 @@ ctxwin/config, `A.app.test_request_context()`; no network).
   change is proven by the hermetic tests and the 8.8% figure above, not by a before/after live run.
 
 Release-note: improved: a free provider with a very small per-request token limit (such as Groq) now gets a real chance on mid-size coding-agent turns, because the hub tries clearing old tool output first instead of ruling it out on the raw size.
+
+## Default blocklist, owner's 2026-12-09 addition
+
+Owner noticed the hub serving `recursive/flint-v1.1:free` and `~recursive/flint-latest:free`
+on OpenRouter overnight, stalling on pure reasoning for 100+ seconds, handing off, then
+getting re-picked a few minutes later. `flint-v1.0` was already blocked (2026-11-11); v1.1 is
+a different identity and had slipped past it.
+
+- **MEASURED first (live, 2026-12-09).** Checked every one of OpenRouter's free models with
+  `_benchmark_score`: after the six already-blocked ones (lfm-3-1.7b, nemotron-3.5-lightning,
+  nemotron-3-ultra-550b-a55b, nemotron-3-nano-omni-reasoning, both gemma-4 variants) and the
+  one unblocked model that scores higher (`nemotron-3.5-super-vl`, 26.25) but is a VISION model
+  (`_is_vision_specialised` True, so the hub puts it behind every other candidate on a plain
+  text turn), the five that were left -- `muse-ember-1.1`, `~recursive/flint-latest`,
+  `recursive/flint-v1.1`, `scaledown/toolcall`, `particle-ai/particle-1` -- ALL score the
+  hub's unknown-family floor (10), the same tier as the already-blocked flint-v1.0. None of
+  them is "better"; Flint v1.1 was simply the last one standing once everything else on
+  OpenRouter's free list was filtered out.
+- **Owner's standing instruction, confirmed the same conversation**: never block a model for
+  being SLOW -- a good, high-scoring model that merely takes a while must still be used and
+  waited for (the hub already does this: `measured_patience`, `cut_not_a_streak`,
+  `fallback_best_overall`). This blocklist addition is unrelated to that: all five blocked ids
+  score the lowest tier and were producing NO answer at all (pure reasoning stall, not a slow
+  but real reply), not a slow-but-good one.
+- **`_DEFAULT_BLOCKED_IDENTITIES`** gained `muse-ember-1.1`, `flint-latest`, `flint-v1.1`,
+  `toolcall`, `particle-1` (checked against the live catalog first: each normalizes to exactly
+  that one id across every host that lists it, with no collision against any stronger model).
+  `_seed_default_blocks` delivers them once to every install on its next boot; applied live to
+  this install immediately through `POST /api/model-identities` (an untick is respected, as
+  always). Covered by a new test in `tests/test_default_blocklist.py`.
+- **Consequence, said plainly.** OpenRouter's free catalog now has nothing left for
+  tool-capable text turns except the one vision-specialised model (held back unless the turn
+  has an image) and whatever the owner later adds a key for. OpenRouter will mostly sit idle
+  for coding-agent work until the owner either un-blocks one of these or adds a stronger free
+  provider there. Full suite re-run: 12388 passed, 2 skipped.
+
+Release-note: improved: five more rock-bottom free OpenRouter models (the ones left after Flint v1.0 was already blocked) are now blocked by default too, so the hub stops repeatedly landing on them overnight.
