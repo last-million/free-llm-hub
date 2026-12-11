@@ -11299,3 +11299,31 @@ GLM, DeepSeek V4.1, Kimi and Qwen are fine to wait for (best quality first). Fla
   2026-10-29) is unchanged. A freed test slot can let two test requests run at once.
 
 Release-note: fix: one slow or wordy model no longer locks a whole provider (and its best models, like Kimi K3.1 Pro) out for hours; no provider or model is set aside for more than 15 minutes, so every model gets a fair chance again.
+## The smallest window that fits, per provider and model (2026-12-11)
+
+Covered by `tests/test_window_best_fit.py` (15, hermetic: windows, scores and headroom faked; includes the
+real `_route_by_difficulty` for tool and chat turns). OWNER DECISION, chosen from two options: when the SAME
+model is served by several providers with different context windows (Qwen 3.8: groq ~8K per request,
+other hosts 128K+), a request goes to the SMALLEST window that holds it. Flag `window_best_fit`
+(`config.get_flag`, default ON; a read that raises counts as off); off = the old host choice.
+
+- **Why this order and not "small windows last".** Only a big-window host can take a big request; any host
+  can take a small one. Spending big-window quota on small requests leaves nothing for the big request that
+  comes next, so best fit is what keeps the big windows available. A host too small for a request is never
+  chosen for it (`_window_fits`, the same bar as everywhere: 1.15x the size + 512).
+- **Windows are per (provider, model)**, as they always were: `_model_ctx_info(pid, model)` (learned from a
+  413/400, the host's own catalog, provider caps such as groq's ~8K per request and google's 250K). An
+  unknown window ("default", or a provider-wide stand-in row) is not a known small one: it comes after
+  every known fit. Ties within `_BEST_FIT_TIE` (10%) still share by quota headroom, then score, as before.
+- **Where**: `_pick_same_model_host(pool, pinned, est=)` (a pinned agent session and a pinned chat
+  conversation), and `_best_fit_rehost(band, pid, model, est)` right after the fresh pick on both paths
+  (agent: the top band before `_fair_spread_band`; chat: the pool). Same weights only, after the
+  request-rate check (`_rh_narrow_hosts`) and inside the same-host score band (`_SAME_HOST_BAND`), so a
+  relay copy never wins by having a smaller window. The size used is the post-clear estimate (`_rr_fit`) on
+  agent turns. A session that outgrows its host moves to the next size once and stays there.
+- `tests/conftest.py` `_window_best_fit_off_unless_tested` keeps the old choice for every other test file.
+- **Limits.** The quick path for trivial tool turns and the simple chat path are unchanged (they already
+  prefer fast, cheap models). A move between hosts drops that provider's prompt cache for one turn. Hosts
+  whose windows are unknown get no preference.
+
+Release-note: improved: when the same model is on several providers with different context sizes, the hub now uses the smallest one that fits each request, keeping the large-context providers free for the big requests only they can handle.

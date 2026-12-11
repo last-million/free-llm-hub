@@ -9676,14 +9676,100 @@ _SAME_HOST_EPS = 0.02   # headroom fractions this close count as tied
 _SAME_HOST_BAND = 3.0
 
 
-def _pick_same_model_host(pool, pinned):
+# THE SMALLEST WINDOW THAT FITS (OWNER DECISION 2026-12-11). One model is often served
+# by several providers with DIFFERENT context windows (Qwen 3.8: groq ~8K per request,
+# other hosts 128K+), and the window is per (provider, model), never per model. The
+# scarce thing is a BIG window: only those hosts can take a big request, while any host
+# can take a small one. So a request that fits several hosts of the same model goes to
+# the SMALLEST known window that holds it (the same bar as _window_fits), keeping the
+# big-window quota for the requests only it can serve; a host too small for the request
+# is never chosen for it. Same weights only (WHICH model answers never changes), after
+# the request-rate check and inside the same-host score band (a relay copy four points
+# down never wins by having a smaller window). An unknown window ("default", or a
+# provider-wide stand-in row) is not a known small one: it comes after every known fit.
+# A session that outgrows its host moves to the next size once (same model). Flag
+# `window_best_fit` (default on; a read that raises counts as off); off = the old choice.
+_BEST_FIT_TIE = 0.10            # windows within 10% of the smallest fit count as equal
+_best_fit_flag_cache = {}       # {"v": (config.get_flag, monotonic, on)}
+
+
+def _best_fit_on():
+    """`window_best_fit`, kept _PSR_FLAG_TTL seconds per reader. Never raises."""
+    try:
+        fn = config.get_flag
+        now = time.monotonic()
+        hit = _best_fit_flag_cache.get("v")
+        if hit and hit[0] is fn and now - hit[1] < _PSR_FLAG_TTL:
+            return hit[2]
+        try:
+            on = bool(fn("window_best_fit", True))
+        except Exception:                                        # noqa: BLE001
+            on = False
+        _best_fit_flag_cache["v"] = (fn, now, on)
+        return on
+    except Exception:                                            # noqa: BLE001
+        return False
+
+
+def _best_fit_hosts(hosts, est):
+    """The (pid, model) hosts with the smallest KNOWN window that holds ~`est` tokens
+    (ties within _BEST_FIT_TIE). `hosts` unchanged when the size is unknown, fewer than
+    two hosts are given, no window is known, or anything fails. Never raises."""
+    try:
+        need = int(est or 0)
+        if need <= 0 or len(hosts) < 2 or not _best_fit_on():
+            return hosts
+        fit = [h for h in hosts if _window_fits(h[0], h[1], need)] or list(hosts)
+        known = []
+        for h in fit:
+            lim, src = _model_ctx_info(h[0], h[1])
+            if src == "default" or (src == "table" and h[0] not in _PROVIDER_HARD_REQUEST_CAP):
+                continue
+            if isinstance(lim, int) and lim > 0:
+                known.append((lim, h))
+        if not known:
+            return fit
+        low = min(lim for lim, _h in known)
+        return [h for lim, h in known if lim <= low * (1.0 + _BEST_FIT_TIE)]
+    except Exception:                                            # noqa: BLE001
+        return hosts
+
+
+def _best_fit_rehost(band, pid, model, est):
+    """For a FRESH pick: the same model on the best-fit host among `band` (score,
+    pid, model) candidates inside the same-host score band. (pid, model) unchanged when
+    it already is one, or when nothing better exists. Never raises."""
+    try:
+        if not est or not _best_fit_on():
+            return pid, model
+        ident = _normalize_model_identity(model)
+        top = _benchmark_score(pid, model)
+        hosts = [(c[1], c[2]) for c in band
+                 if _normalize_model_identity(c[2]) == ident
+                 and _benchmark_score(c[1], c[2]) >= top - _SAME_HOST_BAND]
+        if (pid, model) not in hosts:
+            hosts.append((pid, model))
+        if len(hosts) < 2:
+            return pid, model
+        hosts = _rh_narrow_hosts(hosts) or hosts
+        bf = _best_fit_hosts(hosts, est)
+        if (pid, model) in bf or not bf:
+            return pid, model
+        return max(bf, key=lambda h: _benchmark_score(h[0], h[1]))
+    except Exception:                                            # noqa: BLE001
+        return pid, model
+
+
+def _pick_same_model_host(pool, pinned, est=None):
     """Which provider should serve the pinned MODEL on this turn.
 
     `pinned` is the (pid, model) this conversation started on. Returns a
     (pid, model) from `pool` serving the same underlying model — preferring the
     host with the most free budget LEFT, and choosing at random among hosts that
     are effectively tied so the load genuinely alternates instead of always
-    landing on whichever provider happens to sort first.
+    landing on whichever provider happens to sort first. With the request's size
+    (`est`) known, the smallest window that holds it comes first (see THE SMALLEST
+    WINDOW THAT FITS).
 
     Returns None when the model is no longer a live candidate at all, which is
     the caller's signal to re-pick and re-pin from scratch.
@@ -9705,6 +9791,13 @@ def _pick_same_model_host(pool, pinned):
     hosts = _rh_narrow_hosts(hosts)
     if len(hosts) == 1:
         return hosts[0]
+    if est and _best_fit_on():
+        top = max(_benchmark_score(p, m) for p, m in hosts)
+        hosts = [h for h in hosts
+                 if _benchmark_score(h[0], h[1]) >= top - _SAME_HOST_BAND] or hosts
+        hosts = _best_fit_hosts(hosts, est) or hosts
+        if len(hosts) == 1:
+            return hosts[0]
     best = max(_quota_headroom(p) for p, _m in hosts)
     tied = [h for h in hosts if _quota_headroom(h[0]) >= best - _SAME_HOST_EPS]
     # Headroom alone treats every host of a model as interchangeable, and
@@ -11231,7 +11324,7 @@ def _route_by_difficulty(messages, max_tokens=None, est=None, require_tools=Fals
             # nvidia/z-ai/glm-5.2 while g4f-nvidia served the same model.
             # Now every same-model host shares the load, so the effective daily
             # budget for that model is the SUM of their quotas, not one of them.
-            _host = _pick_same_model_host(agentic, _pinned)
+            _host = _pick_same_model_host(agentic, _pinned, est=_fe)
             if _host:
                 if _host != _pinned:
                     _session_pin_set(_skey, _host[0], _host[1])
@@ -11343,14 +11436,16 @@ def _route_by_difficulty(messages, max_tokens=None, est=None, require_tools=Fals
         # The bandit's task kind (None without a bandit): a role turn set it
         # with the turn's REAL difficulty; otherwise this pick's own.
         _kind = _TASK_KIND_CV.get() or _task_kind(difficulty, require_tools, est)
+        # In the band the least-loaded host wins ties (_fair_spread_band); then the same
+        # model moves to its smallest window that holds the request (_best_fit_rehost).
         with _spread_pick_lock:
             _pool = _rotate_within_run(_pool, _skey)
             _pool = _spread_pool(_pool, _skey)
             _sustain = _model_identity_min_penalty(_pool)
-            _pool = _auto_top_band(_pool, _sustain, kind=_kind)
-            _pool = _fair_spread_band(_pool, est)   # least-loaded host wins ties
-            picked = _weighted_pick(_pool, _sustain)
-            _s, pid, model = picked
+            _pool = _band = _auto_top_band(_pool, _sustain, kind=_kind)
+            _pool = _fair_spread_band(_pool, est)
+            _s, pid, model = _weighted_pick(_pool, _sustain)
+            pid, model = _best_fit_rehost(_band, pid, model, _fe)
             _session_pin_set(_skey, pid, model)
             _note_worker_model(_skey, model, pid)
             _note_route_pick(pid)
@@ -11381,7 +11476,7 @@ def _route_by_difficulty(messages, max_tokens=None, est=None, require_tools=Fals
             pool = [c for c in pool if _window_fits(c[1], c[2], est)] or pool
             _cpin = None
         if _cpin:
-            _host = _pick_same_model_host(pool, _cpin)
+            _host = _pick_same_model_host(pool, _cpin, est=est)
             if _host:
                 return _host[0], _host[1], difficulty
     if difficulty != "simple":
@@ -11427,6 +11522,8 @@ def _route_by_difficulty(messages, max_tokens=None, est=None, require_tools=Fals
                         if _reliability(c[1], c[2]) >= _CHAIN_UNRELIABLE] or pool
             picked = _spread_pick(_healthy) or max(pool, key=_chat_pick_key)
         _s, pid, model = picked
+        # Same model, smallest window that holds it (THE SMALLEST WINDOW THAT FITS).
+        pid, model = _best_fit_rehost(pool, pid, model, est)
         # Remember it for the rest of THIS conversation (see the pin block
         # above). Only real work pins: a conversation that opens with "hi"
         # must not spend the rest of its life on whatever answered that.

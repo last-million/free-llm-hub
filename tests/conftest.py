@@ -502,6 +502,22 @@ def _fair_model_chances_off_unless_tested(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _window_best_fit_off_unless_tested(request, monkeypatch):
+    """THE SMALLEST WINDOW THAT FITS (app `_best_fit_on`, flag `window_best_fit`, default
+    ON since 2026-12-11): the host of a same-model pick is the smallest window that holds
+    the request. Older same-model tests pin the headroom/score choice; off here keeps
+    them so. The feature's own file turns it on."""
+    mod = getattr(request.node, "module", None)
+    if mod is None or mod.__name__.rsplit(".", 1)[-1] != "test_window_best_fit":
+        try:
+            import app
+            monkeypatch.setattr(app, "_best_fit_on", lambda: False)
+        except Exception:
+            pass
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _image_pace_off_unless_tested(request, monkeypatch):
     """THE IMAGE QUEUE (app `_image_pace_reserve`, flag `image_pace_wait`, default ON
     since 2026-11-11): a request to a provider with a documented spacing (Pollinations:
