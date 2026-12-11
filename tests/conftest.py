@@ -75,7 +75,8 @@ def _clear_recent_hop_failures():
     # provider ids ("nvidia", "pa"...), so a rest would follow them into the next test.
     for name in ("_tool_ttft", "_tool_outcomes", "_relay_tool_fail",
                  "_swarm_member_fail", "_empty_200", "_pair_rest", "_local_net_marks",
-                 "_PLANNER_FAILED", "_provider_rest", "_psr_flag_cache"):
+                 "_PLANNER_FAILED", "_provider_rest", "_psr_flag_cache",
+                 "_hub_cut_marks", "_fair_flag_cache", "_quiet_skip_logged"):
         other = getattr(mod, name, None) if mod else None
         if isinstance(other, dict):
             other.clear()
@@ -478,6 +479,23 @@ def _provider_rest_escalation_off_unless_tested(request, monkeypatch):
         try:
             import app
             monkeypatch.setattr(app, "_psr_escalates_on", lambda: False)
+        except Exception:
+            pass
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _fair_model_chances_off_unless_tested(request, monkeypatch):
+    """FAIR CHANCES FOR EVERY MODEL (app `_fair_on`, flag `fair_model_chances`, default
+    ON since 2026-12-11): rests capped at 15 minutes and only real provider evidence
+    rests a whole provider. The older provider-rest / streak tests pin 30-minute rests,
+    escalation and "a reasoning stall counts"; off here keeps them so. The feature's own
+    file turns it on."""
+    mod = getattr(request.node, "module", None)
+    if mod is None or mod.__name__.rsplit(".", 1)[-1] != "test_fair_model_chances":
+        try:
+            import app
+            monkeypatch.setattr(app, "_fair_on", lambda: False)
         except Exception:
             pass
     yield

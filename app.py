@@ -6095,6 +6095,7 @@ def _throttle_failed_hop(pid, model, exc=None, secs=None):
 _RECENT_FAIL_TTL = 600
 _RECENT_FAIL_TAIL = 2                  # recent failures kept past the hop cap
 _recent_hop_fail = {}                # (pid, model) -> (epoch, kind)
+_hub_cut_marks = {}                  # (pid, model) -> epoch of a stall mark the HUB cut short
 _recent_fail_lock = threading.Lock()
 
 
@@ -6112,8 +6113,13 @@ def _note_recent_hop_failure(pid, model, kind, streak=True):
     if _local_net_failed(pid, model):
         return          # this computer could not resolve the host: not the provider's failure
     try:
+        t = time.time()
         with _recent_fail_lock:
-            _recent_hop_fail[(pid, model)] = (time.time(), str(kind or "fail"))
+            _recent_hop_fail[(pid, model)] = (t, str(kind or "fail"))
+            if kind in _RECENT_STALL_KINDS and not streak:
+                _hub_cut_marks[(pid, model)] = t
+            else:
+                _hub_cut_marks.pop((pid, model), None)
     except Exception:                                            # noqa: BLE001
         pass
     if streak and kind in _RECENT_STALL_KINDS:
@@ -6124,7 +6130,12 @@ def _note_recent_hop_failure(pid, model, kind, streak=True):
     if kind in _RECENT_STALL_KINDS:
         # Two stalled models, or a stalled test request after a rest: the PROVIDER
         # rests as a whole (see A PROVIDER THAT KEEPS STALLING RESTS FOR 30 MINUTES).
-        _psr_note_stall(pid)
+        # A stall that only says something about THIS model (see FAIR CHANCES FOR EVERY
+        # MODEL) never rests the provider; it frees a test request instead.
+        if _psr_stall_counts(kind, streak):
+            _psr_note_stall(pid)
+        else:
+            _psr_release_probe(pid)
     _save_learned_state()
 
 
@@ -6133,6 +6144,7 @@ def _clear_recent_hop_failure(pid, model):
     try:
         with _recent_fail_lock:
             _recent_hop_fail.pop((pid, model), None)
+            _hub_cut_marks.pop((pid, model), None)
     except Exception:                                            # noqa: BLE001
         pass
 
@@ -12316,12 +12328,67 @@ def _session_return_pair(key):
 _PROVIDER_STALL_MODELS = 2
 
 
+# FAIR CHANCES FOR EVERY MODEL (OWNER DECISION 2026-12-11: "each provider has many
+# models, so give chances for all models each 15 minutes").
+# MEASURED (hub.log + perf-stats, 2026-12-11): nvidia rested again and again -- 30 min,
+# 1 h, then 2 h -- and took Kimi K3.1 Pro (the best model) with it. The trigger was
+# nvidia/mistral-large-4 "only reasoning for ~107 s" plus Kimi K3.1 Pro (slow: ~4 min
+# per whole answer) being cut, although Mistral Large 4 answered 28 of its last 35
+# requests and Kimi 12 of 23. A reasoning stall proves the provider's gateway is up
+# (it streamed), and a hop the hub cut before that pair's own median first-content time
+# is the hub's choice: neither says the PROVIDER is down, so neither counts toward the
+# provider-wide rest any more (each still sends that one model to the tail for 10 min
+# and feeds its own failure streak). And no rest -- a provider's or one model's -- lasts
+# more than _FAIR_REST_S, so every model gets a new chance at least every 15 minutes.
+# On probation, one failed test request no longer re-rests the provider: the test slot
+# is freed so the next request can try ANOTHER of its models; two different models
+# failing again rests it 15 minutes more. Flag `fair_model_chances` (default on; a flag
+# read that raises counts as off); off = the rules before it, exactly.
+_FAIR_REST_S = 900.0
+_PROVIDER_EVIDENCE_KINDS = ("deadline", "timeout")
+_fair_flag_cache = {}    # {"v": (config.get_flag, monotonic, on)}
+
+
+def _fair_on():
+    """`fair_model_chances`, kept _PSR_FLAG_TTL seconds per reader (it is asked once per
+    candidate while marks exist). A read that raises counts as off. Never raises."""
+    try:
+        fn = config.get_flag
+        now = time.monotonic()
+        hit = _fair_flag_cache.get("v")
+        if hit and hit[0] is fn and now - hit[1] < _PSR_FLAG_TTL:
+            return hit[2]
+        try:
+            on = bool(fn("fair_model_chances", True))
+        except Exception:                                        # noqa: BLE001
+            on = False
+        _fair_flag_cache["v"] = (fn, now, on)
+        return on
+    except Exception:                                            # noqa: BLE001
+        return False
+
+
+def _psr_stall_counts(kind, streak):
+    """Whether a stall of `kind` is evidence about the PROVIDER (see FAIR CHANCES FOR
+    EVERY MODEL). Never raises."""
+    try:
+        if not _fair_on():
+            return True
+        return bool(streak) and kind in _PROVIDER_EVIDENCE_KINDS
+    except Exception:                                            # noqa: BLE001
+        return True
+
+
 def _provider_stalled_models(pid, now):
-    """The models of `pid` that carry a fresh stall mark."""
+    """The models of `pid` that carry a fresh stall mark (with fair chances on: only the
+    marks that say something about the provider -- see FAIR CHANCES FOR EVERY MODEL)."""
+    fair = _fair_on()
+    kinds = _PROVIDER_EVIDENCE_KINDS if fair else _RECENT_STALL_KINDS
     with _recent_fail_lock:
         return {m for (p, m), rec in _recent_hop_fail.items()
-                if p == pid and rec[1] in _RECENT_STALL_KINDS
-                and now - rec[0] <= _RECENT_FAIL_TTL}
+                if p == pid and rec[1] in kinds
+                and now - rec[0] <= _RECENT_FAIL_TTL
+                and not (fair and _hub_cut_marks.get((p, m)) == rec[0])}
 
 
 def _provider_stalling(pid):
@@ -12445,8 +12512,11 @@ def _psr_escalates_on():
 
 
 def _psr_rest_seconds(n):
-    """How long rest number `n` in a row lasts. Never raises."""
+    """How long rest number `n` in a row lasts (never more than _FAIR_REST_S with fair
+    chances on). Never raises."""
     try:
+        if _fair_on():
+            return _FAIR_REST_S
         if int(n) <= 1 or not _psr_escalates_on():
             return _PROVIDER_STALL_REST_S
         return min(_PROVIDER_STALL_REST_S * (2 ** min(int(n) - 1, 10)), _PROVIDER_STALL_REST_CAP)
@@ -12465,6 +12535,8 @@ def _psr_note_stall(pid):
             return
         now = time.time()
         stalled = len(_provider_stalled_models(pid, now))
+        fair = _fair_on()
+        first = _FAIR_REST_S if fair else _PROVIDER_STALL_REST_S
         event = None
         with _provider_rest_lock:
             rec = _provider_rest.get(pid)
@@ -12474,25 +12546,46 @@ def _psr_note_stall(pid):
             if rec is None:
                 if stalled < _PROVIDER_STALL_MODELS:
                     return                          # one stalled model: that pair's business
-                rec = {"until": now + _PROVIDER_STALL_REST_S, "n": 1, "probe": None}
+                rec = {"until": now + first, "n": 1, "probe": None}
                 _provider_rest[pid] = rec
                 event = "rest"
             elif now < float(rec["until"]):
                 if stalled >= _PROVIDER_STALL_MODELS:
-                    rec["until"] = now + _PROVIDER_STALL_REST_S     # still stalling
+                    rec["until"] = now + first      # still stalling
+            elif fair and stalled < _PROVIDER_STALL_MODELS:
+                # One model failed its test: that model goes to the tail on its own and
+                # the test slot is freed, so the next request tries another model.
+                rec["probe"] = None
+                return
             else:
                 rec["n"] = int(rec.get("n") or 1) + 1
                 rec["until"] = now + _psr_rest_seconds(rec["n"])
                 rec["probe"] = None
                 event = "again"
             n = int(rec.get("n") or 1)
-        mins = int((_psr_rest_seconds(n) if event == "again" else _PROVIDER_STALL_REST_S) // 60)
+        mins = int((_psr_rest_seconds(n) if event == "again" else first) // 60)
         if event == "rest":
             _log.info("[provider-rest] %s: %d of its models stalled inside %d min; the whole "
                       "provider rests %d min", pid, stalled, int(_RECENT_FAIL_TTL // 60), mins)
         elif event == "again":
             _log.info("[provider-rest] %s stalled again after its rest; resting another %d min "
                       "(rest %d in a row)", pid, mins, n)
+    except Exception:                                            # noqa: BLE001
+        pass
+
+
+def _psr_release_probe(pid):
+    """A stall that is not evidence about the provider (see FAIR CHANCES FOR EVERY MODEL)
+    ended `pid`'s test request: free the test slot so the next request can try, without
+    renewing the rest. Never raises."""
+    if not _provider_rest:
+        return
+    try:
+        now = time.time()
+        with _provider_rest_lock:
+            rec = _provider_rest.get(pid)
+            if rec and now >= float(rec["until"]) and rec.get("probe"):
+                rec["probe"] = None
     except Exception:                                            # noqa: BLE001
         pass
 
@@ -18696,9 +18789,15 @@ def _rr_set_request_fit(messages, tools, orig_est):
         if _hard_cap_provider_usable():
             hc = _rr_hardcap_fit_est(messages, tools, orig_est)
             g.rr_hardcap_est = hc
-            if isinstance(hc, int) and hc < int(orig_est or 0):
-                _log.info("[ctx] hard-cap fit: a groq-type provider could take "
-                          "~%d tokens after clearing (was ~%d)", hc, int(orig_est or 0))
+            # Logged only when the clearing is what lets such a provider take it: a
+            # 48K request cleared to 47K still does not fit an ~8K cap, and logging
+            # that on every request of a long session was pure noise.
+            cap = max([_PROVIDER_TPM.get(p) or 0 for p in _PROVIDER_HARD_REQUEST_CAP] or [0])
+            if (isinstance(hc, int) and hc < int(orig_est or 0) and cap > 0
+                    and int(hc * 1.15) + 512 <= cap < int(int(orig_est or 0) * 1.15) + 512):
+                _log.info("[ctx] hard-cap fit: clearing old tool output lets a groq-type "
+                          "provider take this request (~%d tokens, was ~%d)",
+                          hc, int(orig_est or 0))
     except Exception:                                            # noqa: BLE001
         pass
     return sent
@@ -22094,6 +22193,10 @@ def _orch_unusable(pid, model, est=0, tools=False, images=False, veto=None):
     return None
 
 
+_QUIET_SKIP_LOG_S = 300.0
+_quiet_skip_logged = {}      # (pid, model, why) -> epoch last logged
+
+
 def _apply_orchestrator(pid, resolved, messages, est=0, tools=False, images=False,
                         veto=None, body=None, diff=None):
     """The router's pick, replaced by the orchestrator chosen for this
@@ -22119,8 +22222,15 @@ def _apply_orchestrator(pid, resolved, messages, est=0, tools=False, images=Fals
                 return pid, resolved
             why = _orch_unusable(back[0], back[1], est, tools, images, veto)
             if why:
-                _log.info("[quiet] returning to %s/%s skipped this turn: %s",
-                          back[0], back[1], why)
+                # Once per pair and reason every few minutes: a tool loop asks on every
+                # request (MEASURED 2026-12-11: 15 identical lines in two minutes).
+                lk = (back[0], back[1], why)
+                if time.time() - _quiet_skip_logged.get(lk, 0.0) >= _QUIET_SKIP_LOG_S:
+                    _quiet_skip_logged[lk] = time.time()
+                    if len(_quiet_skip_logged) > 256:
+                        _quiet_skip_logged.clear()
+                    _log.info("[quiet] returning to %s/%s skipped this turn: %s",
+                              back[0], back[1], why)
                 return pid, resolved
             g.hub_orchestrator = ("%s/%s (it was doing this session's work)"
                                   % (back[0], back[1]))
@@ -48940,6 +49050,8 @@ def _note_pair_failure(pid, model, cls):
                 return
             level = (rest["level"] + 1) if rest else 1
             ttl = min(_STREAK_REST_CAP, _STREAK_REST_BASE * (2 ** (level - 1)))
+            if _fair_on():
+                ttl = min(ttl, _FAIR_REST_S)     # FAIR CHANCES FOR EVERY MODEL
             _pair_rest[(pid, model)] = {"until": now + ttl, "level": level, "cls": cls}
         _log.info("[streak] %s/%s failed the same way (%s) %d times: resting %d min for "
                   "tool turns (level %d)", pid, model, cls, same, int(ttl // 60), level)
@@ -49454,6 +49566,8 @@ def _ls_restore(blob, now=None):
              "cls": str(row[2]["cls"])}
         if r["cls"] not in _STREAK_CLASSES or r["until"] <= now - _STREAK_REST_CAP:
             return False
+        if _fair_on():
+            r["until"] = min(r["until"], now + _FAIR_REST_S)   # FAIR CHANCES FOR EVERY MODEL
         with _empty_200_lock:
             if key in _pair_rest:
                 return False

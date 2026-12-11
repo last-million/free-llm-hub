@@ -11257,3 +11257,45 @@ a different identity and had slipped past it.
   provider there. Full suite re-run: 12388 passed, 2 skipped.
 
 Release-note: improved: five more rock-bottom free OpenRouter models (the ones left after Flint v1.0 was already blocked) are now blocked by default too, so the hub stops repeatedly landing on them overnight.
+
+## Fair chances for every model: no rest past 15 minutes (2026-12-11)
+
+Covered by `tests/test_fair_model_chances.py` (16, hermetic: fake clock, fresh ledgers). OWNER DECISION:
+"each provider has many models, so give chances for all models each 15 minutes", and slow models such as
+GLM, DeepSeek V4.1, Kimi and Qwen are fine to wait for (best quality first). Flag `fair_model_chances`
+(`config.get_flag`, default ON; a flag read that raises counts as off); off = the rules before it, exactly.
+
+- **MEASURED** (hub.log, Activity, perf-stats, 2026-12-11): every OpenCode `coding-max` turn of the evening
+  was served by one model, `openrouter/nvidia/nemotron-3.5-super-vl:free`. Each turn tried dahl's
+  DeepSeek-V4-Flash first (HTTP 429, full), and nvidia was on a provider-wide rest that had grown 30 min ->
+  1 h -> 2 h. The rests were started by `nvidia/mistral-large-4-1t-a52b` "only reasoning for ~107 s" plus a
+  slow Kimi K3.1 Pro cut by the hub, although Mistral Large 4 had answered 28 of its last 35 requests and
+  Kimi 12 of 23 (Kimi averages ~4 min per whole answer). So one model's habit locked the best model out
+  for hours. (g4f had its day quota used up, groq cannot hold 35K-100K requests, glm/zenmux models are
+  blocked or dead, and OpenRouter had only that one model left after the 2026-12-09 blocks.)
+- **What counts as provider evidence** (`_psr_stall_counts`, `_provider_stalled_models`): only a
+  `timeout` or a `deadline` that was a fair wait. A `reasoning_stall` (the gateway streamed, so it is up)
+  and a hop the hub cut before that pair's own median first-content time (`streak=False`, recorded in
+  `_hub_cut_marks` and matched by epoch) still send that one model to the tail for `_RECENT_FAIL_TTL` and
+  feed its own failure streak, but never rest the whole provider.
+- **No rest past `_FAIR_REST_S` (900 s)**: the provider-wide rest (first, renewed, and after a failed test:
+  `_psr_rest_seconds` no longer escalates), one model's failure-streak rest (`_note_pair_failure`), and a
+  rest restored from learned-state.json (both kinds) are all capped at 15 minutes.
+- **Probation tries another model**: when a rest has run out, one failed test request no longer rests
+  the provider again. The failed model goes to the tail on its own, the test slot is freed and the next
+  request tests the provider (with that model behind the others). Two DIFFERENT models failing rest it 15
+  more minutes. A stall that is not evidence frees an in-flight test slot (`_psr_release_probe`).
+- **Quieter log**: `[ctx] hard-cap fit` is logged only when clearing old tool output is what lets a
+  groq-type provider take the request (it was logged on every big request while still far over the
+  ~8K cap), and `[quiet] returning to ... skipped this turn` once per pair and reason every
+  `_QUIET_SKIP_LOG_S` (300 s) (15 identical lines in two minutes were measured).
+- `tests/conftest.py` `_fair_model_chances_off_unless_tested` keeps the old 30-minute / escalating rules
+  for every other test file, and clears `_hub_cut_marks`, `_fair_flag_cache`, `_quiet_skip_logged`.
+- **Limits, said plainly.** A provider that is really down on every model now costs up to two slow user
+  turns (two test requests on two models, each up to its hop budget) every 15 minutes, where it cost one
+  per 30 min-4 h before. That is the owner's quality-first trade. A hub-cut mark restored from
+  learned-state.json after a restart loses its "hub cut" tag (at most 10 minutes of effect). The
+  24-hour auto-block for a model with more than 3 failures and no answer in a day (owner rule,
+  2026-10-29) is unchanged. A freed test slot can let two test requests run at once.
+
+Release-note: fix: one slow or wordy model no longer locks a whole provider (and its best models, like Kimi K3.1 Pro) out for hours; no provider or model is set aside for more than 15 minutes, so every model gets a fair chance again.
