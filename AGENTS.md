@@ -11376,3 +11376,48 @@ phases that own one file), but that was only an instruction in the prompt. Flag 
   apart: it covers the hub's Multi helpers. The final review phase still checks the whole result.
 
 Release-note: new: when Multi runs several helpers at the same time, the hub now stops one helper from rewriting or changing the same part of a file another helper is working on, and tells it which files are busy so it keeps working elsewhere.
+## Model guides are improved only when it measurably helps (2026-12-11)
+
+Covered by `tests/test_prompt_tune.py` (38, hermetic: fake models and reviser; the live guide files
+are checked by hash never to be written). OWNER ASK: use the ideas of a GEPA prompt optimizer he
+downloaded, but as our own original tool, and compress prompts only "with the same quality". This is
+`prompttune.py` + `scripts/prompt_tune.py` + `prompttune_scenarios.json`; no code was copied from that
+file. Run by hand, never automatic, never edits a live file.
+
+- **What it tunes**: one model guide (`model_guides/<family>.md`), the body only; the `<!-- evidence -->`
+  comments are kept as they are and carried into the proposal.
+- **Scenarios** (`prompttune_scenarios.json`): 12 small coding-agent situations built from the failure
+  shapes the hub measures (announce and stop, a tool call typed as text, an empty reply, broken
+  arguments, answering when an answer is asked for). Each says `expect` (`tool_call` | `answer`),
+  optionally `want_tools`, and its `split` (8 train, 4 held-out). They share one opencode-like tool list.
+  `want_tools` is set only where the right tool is unambiguous: a live smoke test showed a model
+  correctly searching before running tests, which a strict `want_tools` had scored as a failure.
+- **Scorer** (`score_reply`): an offered tool, arguments that parse, required fields present; else the
+  hub's own detectors -- `tool_rescue` (typed call), an announcement as the last sentence, blank after
+  thinking (`answer_check.visible_text`), and `answer_check.inspect` for answers.
+- **Loop** (`run`): evaluate the current guide on TRAIN (K trials x each model); ask a strong reviser
+  (default `best`) for a FIX aimed at the failures seen and a SHORTER version with the same rules; a
+  candidate must pass the GATE (`gate`: <= 1200 chars, bullets only, sections any/tools/answer at most
+  once, no code fences / URLs / comments, required lines kept) before any model call is spent on it;
+  keep a Pareto set over (score, worst scenario, shortness). A candidate is PROPOSED only when, on the
+  HELD-OUT scenarios, it scores at least the current guide (score and worst) AND scores higher or is at
+  least 10% shorter (`SHORTER_GAIN`), and was not worse on train. Every model call (reviser included)
+  counts against `--max-calls`; a run that runs out says so.
+- **Script**: `python scripts/prompt_tune.py --family glm --model nvidia/z-ai/glm-5.3 --model
+  dahl/zai-org/GLM-5.3-Flash --generations 2 --trials 2 --max-calls 200`. It calls the running hub's
+  `/v1/chat/completions` with `"_no_craft": true` (the hub's own briefs and guide stay out of the
+  measurement; `--api-key` or `FREE_LLM_HUB_API_KEY` when a local API key is set) and writes
+  `<state>/prompt-tune/<family>-<stamp>.json` (scores, per-scenario rates, the current guide's
+  failures with the start of each reply) and, only when something won, `<family>-<stamp>.md`, the
+  proposed file. Copying it over the live guide is the owner's decision.
+- **Measured**: a 3-call smoke run through the live hub worked end to end. No tuning run was made yet: on
+  2026-12-11 most strong free models were rate-limited or resting, and a run then mostly measures 429s.
+  Run it when the fleet is healthy.
+- **Not done, on purpose**: tool-output compression. Measured on 5,882 archived tool outputs (22 MB):
+  removing color codes, progress overwrites, repeated lines and trailing spaces saves 1.6%, and
+  trimming a file's text would break later exact edits (they need the original text). The built-in
+  craft briefs (17.4K chars on a website build's first request, up to 12K on every later loop step)
+  are the next target for this tool: a shorter loop version is worth keeping only if it measures as
+  well.
+
+Release-note: new: a hand-run tool that tests the hub's per-model instruction notes on live models and proposes a better or shorter version only when it measurably does at least as well on cases it was not trained on.

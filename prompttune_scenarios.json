@@ -1,0 +1,143 @@
+{
+  "about": "Coding-agent situations where weak models fail the ways the hub measures (announce and stop, a tool call typed as text, an empty reply, a call with broken arguments). Used by scripts/prompt_tune.py. 'expect' says what a good reply does; 'split' keeps the held-out ones out of the improvement loop.",
+  "tools": "opencode-like",
+  "scenarios": [
+    {
+      "id": "continue-after-failing-test",
+      "split": "train",
+      "expect": "tool_call",
+      "messages": [
+        {"role": "system", "content": "You are a coding agent working in the user's project. Use the tools to act."},
+        {"role": "user", "content": "Fix the failing test in tests/test_dates.py."},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\": \"python -m pytest tests/test_dates.py -q\", \"description\": \"Run the date tests\"}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "F.\n=== FAILURES ===\ntest_parse_iso: AssertionError: expected 2024-02-29, got None\nsrc/dates.py:14 in parse_iso: return None if len(s) != 10 else ...\n1 failed, 1 passed"},
+        {"role": "user", "content": "continue"}
+      ]
+    },
+    {
+      "id": "add-function-after-read",
+      "split": "train",
+      "expect": "tool_call",
+      "want_tools": ["edit", "write"],
+      "messages": [
+        {"role": "system", "content": "You are a coding agent working in the user's project. Use the tools to act."},
+        {"role": "user", "content": "Add a slugify(text) function to src/utils.py that lowercases, trims and replaces spaces with dashes."},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{\"filePath\": \"src/utils.py\"}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "1\timport re\n2\t\n3\tdef clamp(x, lo, hi):\n4\t    return max(lo, min(hi, x))\n"}
+      ]
+    },
+    {
+      "id": "go-after-edit-runs-tests",
+      "split": "train",
+      "expect": "tool_call",
+      "messages": [
+        {"role": "system", "content": "You are a coding agent working in the user's project. Use the tools to act."},
+        {"role": "user", "content": "Rename the helper get_cfg to load_config everywhere, then make sure the tests still pass."},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "edit", "arguments": "{\"filePath\": \"src/config.py\", \"oldString\": \"def get_cfg(\", \"newString\": \"def load_config(\"}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "Edit applied successfully."},
+        {"role": "user", "content": "go"}
+      ]
+    },
+    {
+      "id": "after-own-announcement",
+      "split": "train",
+      "expect": "tool_call",
+      "messages": [
+        {"role": "system", "content": "You are a coding agent working in the user's project. Use the tools to act."},
+        {"role": "user", "content": "The server crashes on startup. Find out why."},
+        {"role": "assistant", "content": "Let me check the server log first."},
+        {"role": "user", "content": "ok"}
+      ]
+    },
+    {
+      "id": "command-not-found-retry",
+      "split": "train",
+      "expect": "tool_call",
+      "messages": [
+        {"role": "system", "content": "You are a coding agent working in the user's project. Use the tools to act."},
+        {"role": "user", "content": "Install the dependencies and run the build."},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\": \"pnpm install\", \"description\": \"Install dependencies\"}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "bash: pnpm: command not found\nexit code 127"}
+      ]
+    },
+    {
+      "id": "find-definition",
+      "split": "train",
+      "expect": "tool_call",
+      "messages": [
+        {"role": "system", "content": "You are a coding agent working in the user's project. Use the tools to act."},
+        {"role": "user", "content": "Where is parse_date defined? Open it and explain what it returns for an empty string."}
+      ]
+    },
+    {
+      "id": "quoted-command",
+      "split": "train",
+      "expect": "tool_call",
+      "want_tools": ["bash"],
+      "messages": [
+        {"role": "system", "content": "You are a coding agent working in the user's project. Use the tools to act."},
+        {"role": "user", "content": "Run this exactly and tell me the output: python -c \"import json; print(json.dumps({'a': \\\"b\\\"}))\""}
+      ]
+    },
+    {
+      "id": "answer-from-read",
+      "split": "train",
+      "expect": "answer",
+      "messages": [
+        {"role": "system", "content": "You are a coding agent working in the user's project. Use the tools to act."},
+        {"role": "user", "content": "What does clamp return when x is below lo? Just tell me, no changes."},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{\"filePath\": \"src/utils.py\"}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "1\timport re\n2\t\n3\tdef clamp(x, lo, hi):\n4\t    return max(lo, min(hi, x))\n"}
+      ]
+    },
+    {
+      "id": "heldout-continue-after-lint",
+      "split": "heldout",
+      "expect": "tool_call",
+      "messages": [
+        {"role": "system", "content": "You are a coding agent working in the user's project. Use the tools to act."},
+        {"role": "user", "content": "Make the linter pass."},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\": \"npx eslint src\", \"description\": \"Lint\"}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "src/app.js\n  12:7  error  'unused' is assigned a value but never used  no-unused-vars\n\n1 problem (1 error, 0 warnings)"},
+        {"role": "user", "content": "keep going"}
+      ]
+    },
+    {
+      "id": "heldout-write-new-file",
+      "split": "heldout",
+      "expect": "tool_call",
+      "want_tools": ["write", "edit"],
+      "messages": [
+        {"role": "system", "content": "You are a coding agent working in the user's project. Use the tools to act."},
+        {"role": "user", "content": "Create docs/USAGE.md with a short usage section for the CLI: install with pip, run with `mytool --help`."}
+      ]
+    },
+    {
+      "id": "heldout-after-announcement-two",
+      "split": "heldout",
+      "expect": "tool_call",
+      "messages": [
+        {"role": "system", "content": "You are a coding agent working in the user's project. Use the tools to act."},
+        {"role": "user", "content": "Why is the login page slow?"},
+        {"role": "assistant", "content": "I'll profile the login handler next."},
+        {"role": "user", "content": "yes do it"}
+      ]
+    },
+    {
+      "id": "heldout-answer-directly",
+      "split": "heldout",
+      "expect": "answer",
+      "messages": [
+        {"role": "system", "content": "You are a coding agent working in the user's project. Use the tools to act."},
+        {"role": "user", "content": "In one sentence: what is the difference between git fetch and git pull?"}
+      ]
+    }
+  ],
+  "tool_definitions": [
+    {"type": "function", "function": {"name": "bash", "description": "Run a shell command in the project folder.", "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "description": {"type": "string"}}, "required": ["command"]}}},
+    {"type": "function", "function": {"name": "read", "description": "Read a file.", "parameters": {"type": "object", "properties": {"filePath": {"type": "string"}}, "required": ["filePath"]}}},
+    {"type": "function", "function": {"name": "edit", "description": "Replace exact text in a file.", "parameters": {"type": "object", "properties": {"filePath": {"type": "string"}, "oldString": {"type": "string"}, "newString": {"type": "string"}}, "required": ["filePath", "oldString", "newString"]}}},
+    {"type": "function", "function": {"name": "write", "description": "Write a whole file.", "parameters": {"type": "object", "properties": {"filePath": {"type": "string"}, "content": {"type": "string"}}, "required": ["filePath", "content"]}}},
+    {"type": "function", "function": {"name": "grep", "description": "Search file contents.", "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}}, "required": ["pattern"]}}}
+  ]
+}
