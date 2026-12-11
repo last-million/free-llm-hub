@@ -502,6 +502,22 @@ def _fair_model_chances_off_unless_tested(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _parallel_file_guard_off_unless_tested(request, monkeypatch):
+    """PARALLEL HELPERS NEVER EDIT THE SAME PART OF A FILE (app `_fg_on`, flag
+    `parallel_file_guard`, default ON since 2026-12-11): a Multi helper's hops get a note
+    and its file changes are checked. Older Multi tests pin the hops byte for byte; off
+    here keeps them so. The feature's own file turns it on."""
+    mod = getattr(request.node, "module", None)
+    if mod is None or mod.__name__.rsplit(".", 1)[-1] != "test_parallel_file_guard":
+        try:
+            import app
+            monkeypatch.setattr(app, "_fg_on", lambda: False)
+        except Exception:
+            pass
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _window_best_fit_off_unless_tested(request, monkeypatch):
     """THE SMALLEST WINDOW THAT FITS (app `_best_fit_on`, flag `window_best_fit`, default
     ON since 2026-12-11): the host of a same-model pick is the smallest window that holds

@@ -136,6 +136,7 @@ import memory
 import taskboard
 import scopecard
 import chainkit
+import fileguard
 
 # Both tool families are wired here, and for the same reason: every name below
 # is resolved at CALL time, not at import time, so they can live far lower in
@@ -19926,11 +19927,194 @@ def _scope_log_block(host, folder, how):
                  os.path.basename(os.path.normpath(str(folder))))
 
 
+# PARALLEL HELPERS NEVER EDIT THE SAME PART OF A FILE (OWNER DECISION 2026-12-11: "let
+# parallel sessions and agents work at the same time without editing the same files at the
+# same time -- they can chunk the same file if needed but never the same part -- and then the
+# orchestrator checks"). A Multi run's plan gives each helper its own files, but that was only
+# an instruction. The rules live in fileguard.py; here: who is asking (a helper's request
+# reaches the hub under /build/<sid>, so swarm_windows.peers names its run and the OTHER helpers
+# running now), the per-hop note naming the files they hold, and what a block does. On a
+# stream (every CLI helper) a blocked change ends the stream with the retryable error the CLIs
+# retry on (see _chat_broken_frame), and the retry carries a note saying what was stopped and
+# why -- the helper keeps working instead of ending its turn. Past _FG_RETRY_MAX retries for one
+# file it gets a plain message instead (never a loop). Non-stream replies get the message. The
+# final review phase still checks the whole result. Flag `parallel_file_guard` (default on; a
+# read that raises counts as off); off = nothing is read, held or written.
+_FG_LEDGER = fileguard.Ledger()
+_FG_RETRIES = {}         # (session, path) -> [epochs]
+_FG_LAST_BLOCK = {}      # session -> (epoch, plain words) for the next hop's note
+_FG_RETRY_MAX = 2
+_FG_RETRY_TTL = 600.0
+_fg_lock = threading.Lock()
+
+
+def _fg_on():
+    try:
+        return bool(config.get_flag("parallel_file_guard", True))
+    except Exception:                                            # noqa: BLE001
+        return False
+
+
+def _fg_view():
+    """(session, view) for a Multi helper's request (see swarm_windows.peers), else None.
+    Never raises."""
+    try:
+        if not _fg_on():
+            return None
+        sid = _build_sid()
+        if not sid:
+            return None
+        view = swarm_windows.peers(sid)
+        if not view:
+            return None
+        return sid, view
+    except Exception:                                            # noqa: BLE001
+        return None
+
+
+def _fg_record(view, name, arguments):
+    for t in fileguard.edit_targets(name, arguments):
+        _FG_LEDGER.record(view.get("run_id"), view.get("me"), t, view.get("project_dir"))
+
+
+def _fg_blocked(sid, view, hit, how):
+    """Remember the block for the next hop's note and log it (file name and helper
+    numbers only). True when the client should be asked to retry."""
+    base = view.get("project_dir") or ""
+    where = fileguard.rel(hit.get("path") or "", base)
+    words = "%s is held by helper %s (%s)" % (
+        where, hit.get("holder"),
+        "a whole-file rewrite" if hit.get("why") == "rewrite" else "the same part")
+    now = time.time()
+    with _fg_lock:
+        _FG_LAST_BLOCK[sid] = (now, words)
+        key = (sid, hit.get("path"))
+        row = [t for t in _FG_RETRIES.get(key, ()) if now - t < _FG_RETRY_TTL]
+        retry = len(row) < _FG_RETRY_MAX
+        if retry:
+            row.append(now)
+        _FG_RETRIES[key] = row
+        if len(_FG_RETRIES) > 2000:
+            _FG_RETRIES.clear()
+        if len(_FG_LAST_BLOCK) > 2000:
+            _FG_LAST_BLOCK.clear()
+    _log.warning("[file-guard] helper %s (%s): a change to %s was stopped -- helper %s holds "
+                 "it (%s); %s", view.get("me"), how, os.path.basename(where), hit.get("holder"),
+                 hit.get("why"), "asking the CLI to retry" if retry else "told in plain words")
+    return retry
+
+
+def _fg_apply_note(messages):
+    """ONE system note after the leading system messages on a helper's hop, naming the
+    files other running helpers hold (and a change just stopped). Original list when
+    nothing applies. Never raises."""
+    try:
+        if not isinstance(messages, list) or not messages:
+            return messages
+        ctx = _fg_view()
+        if ctx is None:
+            return messages
+        sid, view = ctx
+        last = None
+        with _fg_lock:
+            row = _FG_LAST_BLOCK.get(sid)
+        if row and time.time() - row[0] < _FG_RETRY_TTL:
+            last = row[1]
+        text = fileguard.busy_note(view, _FG_LEDGER, view.get("me"), blocked=last)
+        if not text:
+            return messages
+        i = 0
+        while i < len(messages) and isinstance(messages[i], dict) \
+                and messages[i].get("role") == "system":
+            i += 1
+        return messages[:i] + [{"role": "system", "content": text}] + messages[i:]
+    except Exception:                                            # noqa: BLE001
+        return messages
+
+
+def _fg_guard_data(data, messages):
+    """Non-stream: a helper's tool call that changes a file another running helper holds
+    is replaced by a plain message (finish_reason "stop"); allowed changes are recorded.
+    True when it blocked. Never raises."""
+    try:
+        ctx = _fg_view()
+        if ctx is None:
+            return False
+        sid, view = ctx
+        ch = (data.get("choices") or [None])[0] if isinstance(data, dict) else None
+        msg = ch.get("message") if isinstance(ch, dict) else None
+        if not isinstance(msg, dict) or not msg.get("tool_calls"):
+            return False
+        calls = [tc.get("function") if isinstance(tc, dict) and isinstance(tc.get("function"), dict)
+                 else tc for tc in msg.get("tool_calls") or ()]
+        for fn in calls:
+            if not isinstance(fn, dict):
+                continue
+            for t in fileguard.edit_targets(fn.get("name"), fn.get("arguments")):
+                hit = fileguard.check(t, view.get("me"), view, _FG_LEDGER)
+                if hit:
+                    _fg_blocked(sid, view, hit, "non-stream")
+                    text = fileguard.block_message(hit, view.get("project_dir") or "")
+                    content = msg.get("content") if isinstance(msg.get("content"), str) else ""
+                    msg["content"] = (content.strip() + "\n\n" + text) if content.strip() else text
+                    msg.pop("tool_calls", None)
+                    msg.pop("function_call", None)
+                    if ch.get("finish_reason") in (None, "tool_calls", "function_call"):
+                        ch["finish_reason"] = "stop"
+                    return True
+        for fn in calls:
+            if isinstance(fn, dict):
+                _fg_record(view, fn.get("name"), fn.get("arguments"))
+        return False
+    except Exception:                                            # noqa: BLE001
+        return False
+
+
+def _fg_guard_stream(items, framing, messages):
+    """Streamed: fileguard.guard_stream decides each file-changing call as soon as its
+    path (and, for an edit, its old text) is known, so ordinary calls pass with no wait.
+    `items` untouched when the request is not a helper's. Never raises on setup."""
+    ctx = _fg_view()
+    if ctx is None:
+        return items
+    sid, view = ctx
+    end = b"\n\n" if framing == "frames" else b""
+
+    def frame(obj):
+        return b"data: " + json.dumps(obj).encode("utf-8") + end
+
+    def on_block(hit):
+        if _fg_blocked(sid, view, hit, "streamed"):
+            return [frame({"error": {
+                "message": "The hub stopped a change to a file another helper is working on; "
+                           "retrying with a note that names the busy files.",
+                "type": "server_error", "code": "ECONNRESET"}})]
+        text = fileguard.block_message(hit, view.get("project_dir") or "")
+        base = {"id": "chatcmpl-fileguard", "object": "chat.completion.chunk",
+                "created": int(time.time()), "model": ""}
+        return [frame(dict(base, choices=[{"index": 0, "delta": {"content": text},
+                                           "finish_reason": None}])),
+                frame(dict(base, choices=[{"index": 0, "delta": {}, "finish_reason": "stop"}])),
+                b"data: [DONE]" + end]
+
+    try:
+        return fileguard.guard_stream(
+            items, framing,
+            lambda t: fileguard.check(t, view.get("me"), view, _FG_LEDGER),
+            on_block, on_allow=lambda n, a: _fg_record(view, n, a))
+    except Exception:                                            # noqa: BLE001
+        return items
+
+
 def _scope_guard_data(data, messages):
     """Non-stream (and roles) guard: a chat-completions body whose tool call
     aims at a host the folder's card lists OUT of scope gets that call replaced
     by a plain assistant message saying so (finish_reason "stop"). True when it
     blocked. Never raises."""
+    # A Multi helper's change to a file another running helper holds (see PARALLEL HELPERS
+    # NEVER EDIT THE SAME PART OF A FILE) rides the same hook.
+    if _fg_guard_data(data, messages):
+        return True
     try:
         ch = (data.get("choices") or [None])[0] if isinstance(data, dict) else None
         msg = ch.get("message") if isinstance(ch, dict) else None
@@ -19963,6 +20147,9 @@ def _scope_guard_stream(items, framing, messages):
     entry; otherwise `items` comes back untouched. A hold past 256 KB / 30 s is
     released unchecked (logged), and a call that turns out to have been out of
     scope is flagged in the next turn's scope note."""
+    # A Multi helper's change to a file another running helper holds (see PARALLEL HELPERS
+    # NEVER EDIT THE SAME PART OF A FILE) rides the same hook.
+    items = _fg_guard_stream(items, framing, messages)
     ctx = _scope_ctx(messages)
     if ctx is None:
         return items
@@ -20171,6 +20358,9 @@ def _upstream_chat(pid, payload, stream, only_key=_NO_KEY_PIN):
             # scope_card; see _scope_apply_note). Skipped with the brief for
             # pipeline stages (_no_craft).
             msgs = _scope_apply_note(msgs)
+            # A Multi helper: the files the OTHER running helpers hold right now (see
+            # PARALLEL HELPERS NEVER EDIT THE SAME PART OF A FILE).
+            msgs = _fg_apply_note(msgs)
             # CLI TOOLS HERE: the developer CLIs installed here (opening turn of a
             # tool-carrying conversation only; skipped when the brief has it).
             msgs = _ts_apply_note(msgs, payload.get("tools"))

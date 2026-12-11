@@ -11327,3 +11327,52 @@ other hosts 128K+), a request goes to the SMALLEST window that holds it. Flag `w
   whose windows are unknown get no preference.
 
 Release-note: improved: when the same model is on several providers with different context sizes, the hub now uses the smallest one that fits each request, keeping the large-context providers free for the big requests only they can handle.
+## Parallel helpers never edit the same part of a file (2026-12-11)
+
+Covered by `tests/test_parallel_file_guard.py` (34, hermetic: fake runs and streams). OWNER DECISION: "let
+parallel sessions, agents and sub-agents work at the same time without editing the same files at the same
+time -- they can chunk the same file if needed but never the same part -- and then the orchestrator checks".
+A Multi run's plan already gave each helper its own files (`files` per phase, the dry run serialising two
+phases that own one file), but that was only an instruction in the prompt. Flag `parallel_file_guard`
+(`config.get_flag`, default ON; a read that raises counts as off); off = nothing is read, held or written.
+
+- **`fileguard.py`** (pure stdlib, never raises). `edit_targets(name, arguments)` reads every CLI's
+  file-changing tool calls as `{path, kind: write|edit|delete, old, new}`: opencode `write`/`edit`, Claude
+  Code `Write`/`Edit`/`MultiEdit`, the `str_replace_based_edit_tool` commands, MCP `*__write_file`, codex
+  `apply_patch` (Add / Update / Delete / Move to, freeform text or `{input}`). Reads, searches and shell
+  commands are not file changes. `check(target, me, view, ledger)`:
+  - a WHOLE-FILE write/delete to a file another RUNNING helper owns in the plan or has already edited is
+    blocked (it would erase that helper's work);
+  - an EXACT edit into such a file is allowed when the lines it replaces do not overlap lines that helper
+    wrote there (lines under `MIN_LINE_CHARS` (8) or with fewer than 3 letters/digits never prove an
+    overlap). The CLIs' own edit tools refuse an edit whose old text is no longer in the file, so two
+    helpers editing different parts cannot clobber each other;
+  - a helper that is not running (done, failed, stopped) holds nothing; my own files and text never block
+    me; paths compare in one spelling (absolute, normalised, case-folded).
+  `Ledger` keeps the lines each helper wrote per (run, file), in memory, bounded (2000 files).
+- **`swarm_windows.peers(session_id)`** (read-only): the run, the project folder, this session's holder id
+  (phase index, or `<index>.pair` for a co-pilot) and the OTHER helpers RUNNING now with their planned
+  files.
+- **Hub glue (`_fg_*`, section next to the scope guard)**: a helper's request reaches the hub under
+  `/build/<sid>`, so `_build_sid()` + `peers` identify it. It rides the scope guard's two hooks, so all three
+  protocols and the roles path are covered: `_scope_guard_stream` first runs `_fg_guard_stream`, and
+  `_scope_guard_data` first runs `_fg_guard_data`. The streamed holder (`fileguard.guard_stream`, its own,
+  not scopecard's 30-second one) decides a write as soon as its path arrives and an edit when its old text
+  does, so ordinary calls pass with no wait; non-file tools are never held; a hold past 512 KB is released.
+  A block ends the stream with the retryable error the CLIs retry on (code `ECONNRESET`, no `[DONE]`, see
+  `_chat_broken_frame`), at most `_FG_RETRY_MAX` (2) times per session and file in 10 minutes, then a plain
+  message ending at `stop`. Non-stream replies get the message. `_fg_apply_note` (in `_upstream_chat`, after
+  the scope note) adds ONE system note on a helper's hop naming the files the other running helpers hold,
+  and, for 10 minutes, the change that was just stopped. Log: `[file-guard] helper N (streamed): a change to
+  <file name> was stopped -- helper M holds it (rewrite|same_part)`.
+- `tests/conftest.py` `_parallel_file_guard_off_unless_tested` keeps it off for every other test file.
+- **Limits, said plainly.** Only tool calls the hub can read are checked: a helper that writes a file
+  through a shell command (`cat > f`, `sed -i`, a script it runs) is not seen. The same-part rule compares
+  whole lines: two helpers changing different words of one long line count as different parts only if the
+  old line differs. Two helpers' edits are recorded when the call is SENT, not when the CLI applies it (a
+  call the CLI then fails still counts as written). The ledger is in memory (a hub restart forgets it;
+  plan ownership still applies). Terminal CLI sub-agents (opencode `task`, Claude Code `Task`, codex
+  `spawn_agent`) are the CLI's own and share one session with their parent, so this guard cannot tell them
+  apart: it covers the hub's Multi helpers. The final review phase still checks the whole result.
+
+Release-note: new: when Multi runs several helpers at the same time, the hub now stops one helper from rewriting or changing the same part of a file another helper is working on, and tells it which files are busy so it keeps working elsewhere.

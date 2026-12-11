@@ -3833,6 +3833,47 @@ def worker_info(session_id):
     return None
 
 
+def peers(session_id):
+    """For the hub's file guard (fileguard.py): {"run_id", "project_dir", "me",
+    "others": [{"holder", "title", "files"}]} -- `me` is this session's holder id (the
+    phase index, or "<index>.pair" for a co-pilot) and `others` the OTHER helpers of the
+    same run that are RUNNING now, with the files the plan gave them. None when the
+    session is no helper. Read-only; never raises."""
+    if not session_id:
+        return None
+    try:
+        with _LOCK:
+            runs = list(_RUNS.values())
+        for run in runs:
+            agents = list(getattr(run, "agents", None) or ())
+            me = None
+            for a in agents:
+                if a.session_id == session_id:
+                    me = a.index
+                elif getattr(a, "pair_session", None) == session_id:
+                    me = "%s.pair" % a.index
+                if me is not None:
+                    break
+            if me is None:
+                continue
+            others = []
+            for a in agents:
+                if a.state != RUNNING:
+                    continue
+                if a.session_id and a.index != me:
+                    others.append({"holder": a.index, "title": a.title,
+                                   "files": list(a.files or ())})
+                pair = "%s.pair" % a.index
+                if getattr(a, "pair_session", None) and pair != me:
+                    others.append({"holder": pair, "title": "%s (co-pilot)" % a.title,
+                                   "files": []})
+            return {"run_id": run.id, "project_dir": getattr(run, "project_dir", "") or "",
+                    "me": me, "others": others}
+    except Exception:                                            # noqa: BLE001
+        return None
+    return None
+
+
 def sibling_sessions(session_id):
     """Session ids of the OTHER workers of the run `session_id` works for
     (those that have one yet), in phase order; [] when it is no worker.
