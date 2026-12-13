@@ -11421,3 +11421,42 @@ file. Run by hand, never automatic, never edits a live file.
   well.
 
 Release-note: new: a hand-run tool that tests the hub's per-model instruction notes on live models and proposes a better or shorter version only when it measurably does at least as well on cases it was not trained on.
+
+## Busy is not slow; a model the provider has DEGRADED is skipped (2026-12-13)
+
+Covered by `tests/test_busy_keeps_patience_and_degraded_skip.py` (29, hermetic: fake ledgers and
+response objects, no network). Two flags, `config.get_flag`, default ON; a read that raises counts
+as off = the previous behaviour.
+
+- **MEASURED live (hub.log + /api/activity, 2026-12-13).**
+  1. `nvidia/moonshotai/kimi-k3.1-pro` (score 140.6, the router's first pick; tool-turn first
+     content p50 ~80 s, p90 ~115 s) got HTTP 503 from NVIDIA (busy) on some turns. The 503 left a
+     recent-failure mark (`_recent_hop_failure`, 10 min), and both patience mechanisms refuse a pair
+     with any recent failure, so on the next turn Kimi was cut at the ~108 s best/max mark while
+     still reasoning ("only reasoning for 105s ... handed to the next model", then
+     "[quality-fallback] max->auto: nothing served after 108s") and a weak model served.
+  2. `nvidia/mistralai/mistral-large-4-1t-a52b` and `nvidia/nvidia/nemotron-3.5-bolt-e4b` answered
+     HTTP 400 `{"detail":"Function id '<uuid>': DEGRADED function cannot be invoked"}` (NVIDIA has
+     them down). The hub did not recognise it: 26 failed hops on mistral-large-4 in 40 requests.
+- **Busy keeps the patience** (flag `patience_survives_busy`, `_patience_blocked_by_failure`). In
+  `_measured_patience` and `_ChainClock._qf_room` a recent failure blocks the longer wait only when
+  it was a STALL (`_recent_hop_stall`: deadline, timeout, reasoning_stall, or a sibling of a stalling
+  provider, which `_recent_hop_failure` already reports as "timeout"). A 429, an HTTP 5xx, a
+  connection error or an "announced" reply no longer costs a good slow model its wait. Every other
+  guard is unchanged: reliability band 2, resting, benched, tool-sick, one pair per walk, the caps.
+  `_patience_over` goes through `_measured_patience`; `_qf_cut_too_short` and `reasoning_budget`
+  never looked at the failure ledger, so nothing else needed the change. Flag off = any recent
+  failure blocks, as before.
+- **DEGRADED is a 600 s skip** (flag `degraded_model_skip`, `_DEGRADED_RE`, `_DEGRADED_TTL`). A 400
+  whose text says "DEGRADED function cannot be invoked" (any case, any provider) is read by
+  `_resp_not_offered` like dahl's "not currently offered": routing skips the pair
+  (`_is_model_skipped`), no reliability failure, no dead mark, no refit, never the chain's relayed
+  hard error. `_resp_skip_ttl` picks the TTL (60 s for dahl's wording, unchanged; 600 s for
+  DEGRADED) and `_note_not_offered(pid, model, ttl=None)` files it.
+- **Limits, said plainly.** A pair that is busy many times in a row now keeps getting the longer
+  wait each time it is tried (its own reliability band still demotes it once the failures pile up).
+  The roles path (`_role_judge`) still files a reliability failure for ANY non-200, the not-offered
+  and DEGRADED 400s included (pre-existing for dahl; left as is). A model NVIDIA keeps degraded is
+  re-tried once every 10 minutes. Not measured live after the change.
+
+Release-note: fix: a strong model that the provider was briefly too busy for is no longer cut off early on the next turn, and models the provider has taken down are skipped for 10 minutes instead of being tried on every turn.

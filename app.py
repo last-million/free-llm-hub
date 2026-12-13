@@ -5416,22 +5416,53 @@ _not_offered = {}                      # (pid, model) -> skip-until epoch
 _not_offered_lock = threading.Lock()
 
 
-def _resp_not_offered(resp):
-    """True for an upstream 400 that only says the model is not offered at the
-    moment (see _NOT_OFFERED_RE). Never raises."""
+# A MODEL THE PROVIDER HAS DOWN (flag `degraded_model_skip`, default on).
+# MEASURED 2026-12-13: nvidia answers 400 {"detail": "Function id '<uuid>':
+# DEGRADED function cannot be invoked"} for mistral-large-4-1t-a52b and
+# nemotron-3.5-bolt-e4b while NVIDIA has them down; the router kept opening
+# on mistral-large-4 (26 failed hops in 40 requests). Same treatment as "not
+# currently offered" (a routing skip, no reliability failure, no dead mark, no
+# relayed error, no refit), but for _DEGRADED_TTL: an outage, not a rotation.
+_DEGRADED_RE = re.compile(r"degraded\s+function\s+cannot\s+be\s+invoked", re.I)
+_DEGRADED_TTL = 600
+
+
+def _degraded_skip_on():
     try:
-        if getattr(resp, "status_code", None) != 400:
-            return False
-        return bool(_NOT_OFFERED_RE.search(resp.text or ""))
+        return bool(config.get_flag("degraded_model_skip", True))
     except Exception:                                            # noqa: BLE001
         return False
 
 
-def _note_not_offered(pid, model):
+def _resp_skip_ttl(resp):
+    """Seconds to skip the model for when an upstream 400 only says it is not
+    available right now: _NOT_OFFERED_TTL (dahl's rotation), _DEGRADED_TTL
+    (NVIDIA's DEGRADED function), else None. Never raises."""
+    try:
+        if getattr(resp, "status_code", None) != 400:
+            return None
+        text = resp.text or ""
+        if _NOT_OFFERED_RE.search(text):
+            return _NOT_OFFERED_TTL
+        if _DEGRADED_RE.search(text) and _degraded_skip_on():
+            return _DEGRADED_TTL
+        return None
+    except Exception:                                            # noqa: BLE001
+        return None
+
+
+def _resp_not_offered(resp):
+    """True for an upstream 400 that only says the model is not offered at the
+    moment (see _NOT_OFFERED_RE), or that the provider has it DEGRADED (see
+    _DEGRADED_RE). Never raises."""
+    return _resp_skip_ttl(resp) is not None
+
+
+def _note_not_offered(pid, model, ttl=None):
     if not pid or not model:
         return
     with _not_offered_lock:
-        _not_offered[(pid, str(model))] = time.time() + _NOT_OFFERED_TTL
+        _not_offered[(pid, str(model))] = time.time() + float(ttl or _NOT_OFFERED_TTL)
 
 
 def _is_not_offered(pid, model):
@@ -20718,7 +20749,8 @@ def _upstream_chat(pid, payload, stream, only_key=_NO_KEY_PIN):
         quota.observe_headers(pid, resp.headers, key, payload.get("model"))  # ADAPT to the real quota (per model for per-model-header providers)
         if resp.status_code == 400 and _resp_not_offered(resp):
             # Not loaded THIS minute (see _NOT_OFFERED_RE): a short skip only.
-            _note_not_offered(pid, payload.get("model"))
+            # A DEGRADED model (see _DEGRADED_RE) is skipped for longer.
+            _note_not_offered(pid, payload.get("model"), _resp_skip_ttl(resp))
         elif resp.status_code == 400:             # learn a small context window from the error
             _note_gemini_signature_rejection(pid, payload, resp)
             _learn_context_limit(pid, payload.get("model"), resp)
@@ -42157,6 +42189,31 @@ _PATIENT_MULT = 1.1
 _PATIENT_MAX_SHARE = 0.6
 
 
+# BUSY IS NOT SLOW (flag `patience_survives_busy`, default on). MEASURED 2026-12-13:
+# nvidia kimi-k3.1-pro (the top model; tool-turn first content p50 ~80 s, p90
+# ~115 s) got an HTTP 503 from NVIDIA on one turn; that filed a recent-failure
+# mark, so on the NEXT turn neither _measured_patience nor _qf_room would wait for
+# it, the ~108 s best/max mark cut it mid-reasoning and a weak model served. A
+# 503/429/HTTP error says "busy", not "slow": only a recent STALL (deadline,
+# timeout, reasoning_stall, or a sibling of a stalling provider) blocks the longer
+# wait. Every other guard (reliability band, rest, bench, tool-sick, one pair per
+# walk, the caps) is unchanged.
+def _patience_blocked_by_failure(pid, model):
+    """True when a recent failure of this pair rules out the longer wait. Flag on:
+    only a stall. Flag off (or the flag read fails): any recent failure. Never
+    raises."""
+    try:
+        busy_ok = bool(config.get_flag("patience_survives_busy", True))
+    except Exception:                                            # noqa: BLE001
+        busy_ok = False
+    try:
+        if busy_ok:
+            return bool(_recent_hop_stall(pid, model))
+        return bool(_recent_hop_failure(pid, model))
+    except Exception:                                            # noqa: BLE001
+        return True
+
+
 def _measured_patience(pid, model, tools, limit):
     """Seconds this pair may wait for its first content on the strength of its OWN
     measured p90, or None (no record, failing, flag off). Never raises."""
@@ -42166,7 +42223,8 @@ def _measured_patience(pid, model, tools, limit):
         m = _qf_first_content_ms(pid, model, tools)
         if not m:
             return None
-        if (_recent_hop_failure(pid, model) or _chain_reliability_band(pid, model) >= 2
+        if (_patience_blocked_by_failure(pid, model)
+                or _chain_reliability_band(pid, model) >= 2
                 or _pair_resting(pid, model) or _is_pair_benched(pid, model)
                 or (tools and _tool_turn_sick(pid, model))):
             return None
@@ -42831,7 +42889,7 @@ class _ChainClock:
             if used is not None and used != (pid, model):
                 return room
             m = _qf_first_content_ms(pid, model, self.tools)
-            if (not m or _recent_hop_failure(pid, model)
+            if (not m or _patience_blocked_by_failure(pid, model)
                     or _chain_reliability_band(pid, model) >= 2):
                 return room
             need = _QF_EXT_MULT * float(m[1]) / 1000.0
