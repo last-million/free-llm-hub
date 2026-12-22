@@ -11167,7 +11167,7 @@ Release-note: fix: when a free model finishes a reply by saying what it will do 
 
 Owner: "make the repo open source 100%". The project moved from PolyForm Noncommercial 1.0.0 to the MIT
 License: `LICENSE` (the canonical text only, so GitHub detects it), README, `pyproject.toml` and the
-dashboard footer. The only outside commit (`a972b44`) is not on main and none of its lines survive;
+dashboard footer. PR #4's commit (`a972b44`) was merged on 2026-12-22 keeping main's tree (`-s ours`): it is in the history and none of its lines are in the code;
 vendored code under `.agents/skills/last30days/` and `skills_ecc/` is MIT and keeps its own notices.
 Copies already taken under the old license keep the terms they were given. Do not add use restrictions
 or extra text to `LICENSE`.

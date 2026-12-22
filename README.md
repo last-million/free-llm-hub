@@ -438,7 +438,20 @@ recording the measurement or the live failure that produced them.
 🎥 **[Video tutorial (Arabic)](https://www.youtube.com/watch?v=T_HS_Yl77SA)** ·
 💬 **[Discord](https://discord.gg/HK9qKNKGY)**
 
+<img src="static/discord.svg" width="18" height="18" alt="Discord" align="top"> **MDV — Moroccan Digital Vibes** community
+
 *Made by **Last-Million** from **Calvoun**.*
+
+---
+
+## Contributors
+
+**[Last-Million](https://github.com/last-million)** — creator and owner of the project.
+
+With thanks to:
+
+- [@osumtr-web](https://github.com/osumtr-web) — proposed the `/health` and `/ready` probes (#4)
+- [@rachidd31](https://github.com/rachidd31) — README improvement (#6)
 
 ---
 
