@@ -5,7 +5,7 @@ endpoint speaking OpenAI, Anthropic, Ollama and Gemini — and wires Claude Code
 Codex, opencode, aider and 9 more CLIs onto them in one click.**
 
 Runs on `127.0.0.1`. No account, no telemetry, no cloud. Your keys stay on your
-machine and environment, encrypted at rest.
+machine, encrypted at rest.
 
 
 ```
